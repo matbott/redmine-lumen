@@ -4,6 +4,34 @@ All notable changes to Lumen are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.7] — 2026-11-30
+
+Bring Lumen level with `redmine-modern-theme-mf-v7` 1.8.7. Both themes now carry the same
+fixes.
+
+### Fixed
+
+- **Vistazo: "en NaN d" on every attention row.** Redmine renders the dates in the issue
+  list already formatted (`07/11/2026`, `11/13/2026 07:47 AM`), not ISO as the JSON API
+  did. The old `isoFromText` only accepted ISO, the date came out invalid and the
+  difference was `NaN`. New `parseCellDate()` accepts both and ignores the time. The
+  day/month order is not guessed from the language: both variants are validated as real
+  dates and, when both are valid, `Intl.DateTimeFormat` for the page locale decides
+  (`RM_I18N.dayFirst()`, deduced with 25/12/2001).
+- **Vistazo: MTTR chip stuck on "—".** Two causes: `parseCellDate` was scoped inside the
+  attention closure so the MTTR block (another `safe()`) threw
+  `parseCellDate is not defined`; and with `set_filter=1` + `f[]/op[]/v[]` Redmine 7
+  ignores the `c[]=` and returns the saved query's columns (no `closed_on`/`created_on`).
+  `parseCellDate` now lives at module scope and the URL uses `status_id=c`.
+- The due-date colouring `parseDate` guessed the day/month order from `lang` and would
+  read `07/11` as 7 November on an `en` server; it now delegates to `parseCellDate`.
+
+### Changed
+
+- Issue list group rows (`tr.group td`) use `1rem` instead of `.75rem` (12px → 16px), so
+  the group header reads like the rest of the list.
+- The theme version is now `1.8.7`.
+
 ## [1.8.3] — 2026-11-24
 
 ### Fixed

@@ -14,7 +14,7 @@
 var RM_THEME = {
   id: 'redmine-lumen',
   name: 'Lumen',
-  version: '1.8.7'
+  version: '1.8.8'
 };
 
 /* ── TRANSLATIONS ─────────────────────────────────────────────

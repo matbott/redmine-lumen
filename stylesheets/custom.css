@@ -354,25 +354,6 @@ table.issue-report td.vz-prog { white-space: nowrap; }
 .vz-prog-in .vz-bar { flex: none; width: 64px; }
 .vz-prog-in a, .vz-prog-in > span:last-child { min-width: 34px; text-align: right; }
 
-/* RedmineUP Vistazo — custom fields de mensajes y fechas.
-   Los campos personalizados de soporte (mensaje) y de fecha no forman parte del panel
-   Vistazo; se ocultan en el issue details para no ensanchar el layout.
-
-   Redmine renders every custom field as `.attribute.<format>_cf.cf_<id>`, where `<format>`
-   is the field FORMAT (int_cf, float_cf, list_cf, text_cf, date_cf…), and the matching label
-   carries for="issue_custom_field_values_<id>". Both patterns are pinned because not every
-   plugin build emits the class on the wrapper.
-
-   NOTE (verified on Redmine 7.0.3): this instance only defines `int_cf cf_3`, so these rules
-   select nothing yet — they are correct but dormant. Core date attributes (start-date /
-   due-date) are NOT _cf and are untouched on purpose. */
-body.controller-issues .issue.details .attribute[class*="text_cf"],
-body.controller-issues .issue.details .attribute[class*="date_cf"],
-body.controller-issues .issue.details .attribute:has(> .label[for*="text_cf"]),
-body.controller-issues .issue.details .attribute:has(> .label[for*="date_cf"]) {
-  display: none !important;
-}
-
 
 /* Barra de progreso (compartida) */
 .vz-bar {

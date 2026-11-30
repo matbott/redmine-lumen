@@ -4,6 +4,20 @@ All notable changes to Lumen are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.8.8] — 2026-11-30
+
+### Removed
+
+- The rule in `custom.css` that hid custom fields in the issue details
+  (`body.controller-issues .issue.details .attribute[class*="text_cf"]`, `date_cf`, and
+  the `:has(> .label[for*="…"])` variants). It was added in 1.7.7 to keep the project
+  *notice* fields out of Vistazo, but it selected by custom-field **format**, not by
+  field, so it also hid any legitimate text or date custom field on issues. A new field
+  silently stopped showing up.
+- The problem is specific to one project and purely cosmetic, so it belongs in the
+  project plugin's `view_customized` as a targeted `cf_<id>` rule, not in the theme.
+  Lesson: never hide by field format — always by `cf_<id>`.
+
 ## [1.8.7] — 2026-11-30
 
 Bring Lumen level with `redmine-modern-theme-mf-v7` 1.8.7. Both themes now carry the same

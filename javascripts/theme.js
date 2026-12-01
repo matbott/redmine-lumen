@@ -1143,6 +1143,45 @@ var RM_I18N = (function () {
 })();
 
 
+var RM_CSV = (function () {
+  function csv(url) {
+    return fetch(url, { headers: { 'Accept': 'text/csv' }, credentials: 'same-origin' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + url);
+        var type = r.headers.get('content-type') || '';
+        if (type.indexOf('csv') === -1) throw new Error('Unexpected content-type: ' + type);
+        return r.text();
+      });
+  }
+
+  function csvRows(source) {
+    var rows = [], row = [], cell = '', quoted = false;
+    for (var i = 0; i < source.length; i++) {
+      var ch = source[i];
+      if (quoted) {
+        if (ch === '"') {
+          if (source[i + 1] === '"') { cell += '"'; i++; }
+          else quoted = false;
+        } else {
+          cell += ch;
+        }
+      } else if (ch === '"') {
+        quoted = true;
+      } else if (ch === ',') {
+        row.push(cell); cell = '';
+      } else if (ch === '\n') {
+        row.push(cell); rows.push(row); row = []; cell = '';
+      } else if (ch !== '\r') {
+        cell += ch;
+      }
+    }
+    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+    return rows;
+  }
+
+  return { read: csv, rows: csvRows };
+})();
+
 /* ============================================================
    LOCAL CUSTOMISATIONS — project overview hero ("Vistazo moderno")
    Replaces the plain title with a hero + KPI cards and a two-column
@@ -1327,46 +1366,93 @@ var RM_I18N = (function () {
       $chip.toggleClass('is-zero', value === 0);
     };
 
-    /* Totales desde el listado HTML, no desde /issues.json.
-       La API REST de Redmine no autentica por cookie: responder 401 con
-       WWW-Authenticate dispara el popup de usuario/contrasena del navegador y
-       rompe los graficos. Estas paginas (mismo filtro que el link de cada chip)
-       si usan la sesion. El total sale de ".pagination .items" -> "(1-25/342)".
-       Costo: una request por indicador, igual que antes, con HTML en vez de 1 fila. */
-    var vzCountCache = {};
-    var vzCountPending = {};
-    var vzTotal = function (doc) {
-      var items = doc.querySelector('.pagination .items');
-      if (items) {
-        var m = (items.textContent || '').match(/(\d+)\s*[-\u2013]\s*(\d+)\s*\/\s*(\d+)/);
-        if (m) return parseInt(m[3], 10);
-      }
-      // Pagina unica: sin ".items", se cuentan las filas (menos el pie vacio).
-      var rows = doc.querySelectorAll('table.issues tbody tr');
-      var n = 0;
-      Array.prototype.forEach.call(rows, function (tr) { if (!tr.classList.contains('nodata')) n++; });
-      return n;
+    // Redmine exports CSV with cookie authentication and without saving the issue query.
+    // Keep HTML query URLs for links the user deliberately opens.
+    var fetchIssueCsv = function (filters, columns, sort) {
+      var url = new URL(queryUrl(filters), location.href);
+      url.pathname += '.csv';
+      url.searchParams.set('encoding', 'UTF-8');
+      url.searchParams.set('field_separator', ',');
+      url.searchParams.set('sort', sort);
+      url.searchParams.append('c[]', 'id');
+      columns.forEach(function (column) { url.searchParams.append('c[]', column); });
+
+      return RM_CSV.read(url.pathname + url.search).then(function (source) {
+        var rows = RM_CSV.rows(source);
+        if (!rows.length || rows[0][0] !== '#' || rows.slice(1).some(function (row) { return !/^[1-9]\d*$/.test(row[0]); })) {
+          throw new Error('Invalid issue CSV');
+        }
+        return rows;
+      });
     };
-    // Devuelve una promesa con el total; cachea por URL (el listado no cambia en la sesion).
-    var vzCount = function (url) {
-      if (vzCountCache[url] != null) return Promise.resolve(vzCountCache[url]);
-      if (vzCountPending[url]) return vzCountPending[url];
-      var p = fetch(url, { headers: { 'Accept': 'text/html' }, credentials: 'same-origin' })
-        .then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status);
-          var fp = '';
-          try { fp = new URL(r.url, location.href).pathname; } catch (e) { fp = ''; }
-          if (/^\/login(?:\/|$)/.test(fp)) throw new Error('Auth required');
-          return r.text();
-        })
-        .then(function (txt) {
-          var n = vzTotal(new DOMParser().parseFromString(txt, 'text/html'));
-          vzCountCache[url] = n;
-          return n;
-        })
-        .catch(function (e) { delete vzCountPending[url]; throw e; });
-      vzCountPending[url] = p;
-      return p;
+
+    var countIssues = function (filters) {
+      // Redmine caps each CSV export. Walk descending issue IDs until no rows remain.
+      function next(before, total) {
+        var batchFilters = before === null ? filters : filters.concat([['issue_id', '<=', before - 1]]);
+        return fetchIssueCsv(batchFilters, [], 'id:desc').then(function (rows) {
+          if (rows.length === 1) return total;
+          var last = Number(rows[rows.length - 1][0]);
+          if (before !== null && last >= before) throw new Error('Issue CSV did not advance');
+          total += rows.length - 1;
+          return last === 1 ? total : next(last, total);
+        });
+      }
+      return next(null, 0);
+    };
+
+    var vzCounts = Object.create(null);
+    var vzCount = function (filters) {
+      var key = queryUrl(filters);
+      if (!vzCounts[key]) {
+        vzCounts[key] = countIssues(filters).catch(function (error) {
+          delete vzCounts[key];
+          throw error;
+        });
+      }
+      return vzCounts[key];
+    };
+
+    var previewIssues = function (filters, columns, sort, limit) {
+      var issues = [];
+
+      function readBatch(batchFilters, fields) {
+        return fetchIssueCsv(batchFilters, fields, sort).then(function (rows) {
+          if (rows.length === 1 || rows[0].length === fields.length + 1) {
+            return { rows: rows, fields: fields };
+          }
+          // Redmine omits fields disabled for all trackers in the project.
+          return Promise.all(fields.map(function (field) {
+            return fetchIssueCsv(batchFilters, [field], sort).then(function (probe) {
+              return probe[0].length === 2;
+            });
+          })).then(function (available) {
+            var enabled = fields.filter(function (_, index) { return available[index]; });
+            return fetchIssueCsv(batchFilters, enabled, sort).then(function (selectedRows) {
+              if (selectedRows[0].length !== enabled.length + 1) throw new Error('Unexpected issue CSV columns');
+              return { rows: selectedRows, fields: enabled };
+            });
+          });
+        });
+      }
+
+      function next(fields) {
+        // Exclude the rows already displayed, even with a very low export limit.
+        var seen = issues.map(function (issue) { return issue.id; });
+        var batchFilters = seen.length ? filters.concat([['issue_id', '!', seen]]) : filters;
+        return readBatch(batchFilters, fields).then(function (batch) {
+          if (batch.rows.length === 1) return issues;
+          batch.rows.slice(1, limit - issues.length + 1).forEach(function (row) {
+            if (seen.indexOf(row[0]) !== -1) throw new Error('Issue CSV did not advance');
+            var issue = { id: row[0] };
+            batch.fields.forEach(function (field, index) { issue[field] = row[index + 1]; });
+            issues.push(issue);
+          });
+          return issues.length < limit ? next(batch.fields) : issues;
+        });
+      }
+
+      return next(columns);
     };
 
     // Per-project, per-browser Vistazo settings (panel in block 8).
@@ -1520,8 +1606,8 @@ var RM_I18N = (function () {
 
       var row = function (item) {
         var i = item.issue;
-        var who = i.assigned_to ? i.assigned_to.name : RM_I18N.t('unassigned');
-        var prio = i.priority ? i.priority.name : '';
+        var who = i.assigned_to || RM_I18N.t('unassigned');
+        var prio = i.priority || '';
         var note = '';
         if (item.since != null) {
           note = RM_I18N.t('agoDays', { n: item.since });
@@ -1543,95 +1629,51 @@ var RM_I18N = (function () {
 
       var dueDays = function (i) {
         if (!i.due_date) return null;
-        var d = new Date(i.due_date + 'T00:00:00');
+        var d = new Date(parseCellDate(i.due_date) + 'T00:00:00');
         if (isNaN(d)) return null;
         return Math.round((d - today) / DAY);
       };
       var staleDays = function (i) {
         if (!i.updated_on) return null;
-        var d = new Date(i.updated_on + 'T00:00:00');
+        var d = new Date(parseCellDate(i.updated_on) + 'T00:00:00');
         if (isNaN(d)) return null;
         return Math.max(0, Math.round((today - d) / DAY));
       };
 
       $box.html('<h3>' + T_ATTN + '</h3>' + sk);
 
-      /* Los tres listados se leen del HTML (misma sesión, sin popup de credenciales).
-         Cada uno trae el total y hasta 4 filas; el orden lo define el propio listado. */
-      var attnUrl = function (filters, sort, perPage) {
-        return queryUrl(filters) + '&sort=' + encodeURIComponent(sort) + '&per_page=' + perPage;
-      };
-      var listUrl = {
-        late: attnUrl([['status_id', 'o'], ['due_date', '<=', daysAgo(1)]], 'due_date', 4),
-        soon: attnUrl([['status_id', 'o'], ['due_date', '><', [daysAgo(0), daysAgo(-7)]]], 'due_date', 4),
-        stalled: attnUrl([['status_id', 'o'], ['updated_on', '<=', daysAgo(vzConf.stalledDays)]], 'updated_on:asc', 4)
-      };
-      // Clases que Redmine pone por defecto en las celdas de fecha; si no están, se
-      // piden explícitamente con c[]= para que existan siempre.
-      var attnFetch = function (url) {
-        return fetch(url + '&c%5B%5D=due_date&c%5B%5D=updated_on&c%5B%5D=subject&c%5B%5D=assigned_to&c%5B%5D=priority',
-                     { headers: { 'Accept': 'text/html' }, credentials: 'same-origin' })
-          .then(function (r) {
-            if (!r.ok) throw new Error('HTTP ' + r.status);
-            var fp = '';
-            try { fp = new URL(r.url, location.href).pathname; } catch (e) { fp = ''; }
-            if (/^\/login(?:\/|$)/.test(fp)) throw new Error('Auth required');
-            return r.text();
-          })
-          .then(function (txt) { return new DOMParser().parseFromString(txt, 'text/html'); });
-      };
-
-      var cellText = function (tr, cls) {
-        var td = tr.querySelector('td.' + cls);
-        return td ? (td.textContent || '').trim() : '';
-      };
-      // Convierte las filas del listado al mismo formato que consumía la API.
-      var toItems = function (doc, withUpdated) {
-        var out = [];
-        Array.prototype.forEach.call(doc.querySelectorAll('table.issues tbody tr'), function (tr) {
-          if (tr.classList.contains('nodata')) return;
-          var link = tr.querySelector('td.subject a[href^="/issues/"]');
-          if (!link) return;
-          var id = (link.getAttribute('href') || '').match(/^\/issues\/(\d+)/);
-          var cell = tr.querySelector('td.subject');
-          var subj = cell ? (cell.textContent || '').replace(/^\s*#?\d+\s*/, '').trim() : '';
-          var who = cellText(tr, 'assigned_to');
-          var prio = cellText(tr, 'priority');
-          var item = { id: id ? id[1] : '', subject: subj, due_date: parseCellDate(cellText(tr, 'due_date')) };
-          if (who) item.assigned_to = { name: who };
-          if (prio) item.priority = { name: prio };
-          if (withUpdated) item.updated_on = parseCellDate(cellText(tr, 'updated_on'));
-          out.push(item);
-        });
-        return out;
+      var lateFilters = [['status_id', 'o'], ['due_date', '<=', daysAgo(1)]];
+      var soonFilters = [['status_id', 'o'], ['due_date', '><', [daysAgo(0), daysAgo(-7)]]];
+      var stalledFilters = [['status_id', 'o'], ['updated_on', '<=', daysAgo(vzConf.stalledDays)]];
+      var loadAttention = function (filters, dateColumn, sort) {
+        return Promise.all([
+          vzCount(filters),
+          previewIssues(filters, ['subject', 'assigned_to', 'priority', dateColumn], sort, 4)
+        ]).then(function (result) { return { count: result[0], issues: result[1] }; });
       };
 
       Promise.all([
-        attnFetch(listUrl.late),
-        attnFetch(listUrl.soon),
-        vzConf.attnStalled ? attnFetch(listUrl.stalled) : Promise.resolve(null)
+        loadAttention(lateFilters, 'due_date', 'due_date:asc,id:desc'),
+        loadAttention(soonFilters, 'due_date', 'due_date:asc,id:desc'),
+        vzConf.attnStalled ? loadAttention(stalledFilters, 'updated_on', 'updated_on:asc,id:desc') : { count: 0, issues: [] }
       ])
-        .then(function (docs) {
+        .then(function (results) {
           if (token !== vzAttnToken) return;
-          var lateItems = toItems(docs[0]);
-          var soonItems = toItems(docs[1]);
-          var stalledItems = docs[2] ? toItems(docs[2], true) : [];
-          var total = function (doc) { return doc ? vzTotal(doc) : 0; };
 
-          var late = lateItems.map(function (i) {
+          var late = results[0].issues.map(function (i) {
             return { issue: i, days: dueDays(i), cls: 'is-late' };
           });
-          var soon = soonItems.map(function (i) {
+          var soon = results[1].issues.map(function (i) {
             return { issue: i, days: dueDays(i), cls: 'is-soon' };
           });
-          var stalled = stalledItems.map(function (i) {
+          var stalled = results[2].issues.map(function (i) {
             return { issue: i, since: staleDays(i), cls: 'is-stalled' };
           });
 
           $box.html(
-            section('vz-attn-late', RM_I18N.t('lateTitle', { n: total(docs[0]) }), late, RM_I18N.t('nothingLate')) +
-            section('vz-attn-soon', RM_I18N.t('soonTitle', { n: total(docs[1]) }), soon, RM_I18N.t('nothingSoon')) +
-            section('vz-attn-stalled', RM_I18N.t('stalledTitle', { days: vzConf.stalledDays, n: total(docs[2]) }), stalled, RM_I18N.t('nothingStalled'))
+            section('vz-attn-late', RM_I18N.t('lateTitle', { n: results[0].count }), late, RM_I18N.t('nothingLate')) +
+            section('vz-attn-soon', RM_I18N.t('soonTitle', { n: results[1].count }), soon, RM_I18N.t('nothingSoon')) +
+            section('vz-attn-stalled', RM_I18N.t('stalledTitle', { days: vzConf.stalledDays, n: results[2].count }), stalled, RM_I18N.t('nothingStalled'))
           );
           vzApply();
         })
@@ -1822,26 +1864,25 @@ var RM_I18N = (function () {
     safe('operacion', function () {
       if (!hasIssues) return;
 
-      var today = daysAgo(0);
       var weekAgo = daysAgo(7);
 
       var ops = [
         { id: 'unassigned', label: RM_I18N.t('unassignedChip'),
-          href: queryUrl([['status_id', 'o'], ['assigned_to_id', '!*']]) },
+          filters: [['status_id', 'o'], ['assigned_to_id', '!*']] },
         { id: 'overdue', label: RM_I18N.t('overdueChip'), danger: true,
-          href: queryUrl([['status_id', 'o'], ['due_date', '<=', daysAgo(1)]]) },
+          filters: [['status_id', 'o'], ['due_date', '<=', daysAgo(1)]] },
         { id: 'nodue', label: RM_I18N.t('noDueChip'),
-          href: queryUrl([['status_id', 'o'], ['due_date', '!*']]) },
+          filters: [['status_id', 'o'], ['due_date', '!*']] },
         { id: 'new', label: RM_I18N.t('newChip'),
-          href: queryUrl([['created_on', '>=', weekAgo]]) },
+          filters: [['created_on', '>=', weekAgo]] },
         { id: 'closed', label: RM_I18N.t('closedChip'),
-          href: queryUrl([['status_id', 'c'], ['updated_on', '>=', weekAgo]]) },
+          filters: [['status_id', 'c'], ['updated_on', '>=', weekAgo]] },
         { id: 'mttr', label: RM_I18N.t('avgCloseChip'), href: proj + '/issues/report', avg: true }
       ];
 
       var chips = '<div class="vz-ops" aria-label="' + RM_I18N.t('opsAria') + '">' +
         ops.map(function (op) {
-          return '<a class="vz-op' + (op.danger ? ' is-danger' : '') + '" id="vz-op-' + op.id + '" href="' + op.href + '">' +
+          return '<a class="vz-op' + (op.danger ? ' is-danger' : '') + '" id="vz-op-' + op.id + '" href="' + (op.href || queryUrl(op.filters)) + '">' +
             '<b>\u2014</b><span>' + op.label + '</span></a>';
         }).join('') + '</div>';
 
@@ -1849,44 +1890,23 @@ var RM_I18N = (function () {
       if (!$kpis.length) return;
       $kpis.after(chips);
 
-      function count(url) {
-        // per_page=1: el total sale del paginador, no hace falta traer 25 filas.
-        return vzCount(url + (url.indexOf('?') < 0 ? '?' : '&') + 'per_page=1')
-          .then(function (n) { return typeof n === 'number' ? n : null; });
-      }
-
       ops.forEach(function (op) {
         if (op.avg) return;
-        count(op.href)
+        vzCount(op.filters)
           .then(function (n) { setOpValue(op.id, n); })
           .catch(function (e) { console.error('Vistazo moderno [' + op.id + ']:', e); setOpValue(op.id, null); });
       });
 
-      // Tiempo medio de cierre sobre las últimas 30 cerradas, leído del listado HTML
-      // (columnas closed_on y created_on pedidas con c[]=), sin pasar por la API.
-      // Ojo: con set_filter=1 + f[]/op[]/v[] Redmine ignora las c[]= y devuelve las
-      // columnas del query guardado (sin closed_on/created_on), así que el MTTR salía
-      // vacío. La forma status_id=... sí respeta las columnas pedidas.
-      var mttrUrl = proj + '/issues?set_filter=1&status_id=c' +
-        '&sort=closed_on%3Adesc&per_page=30&c%5B%5D=closed_on&c%5B%5D=created_on';
-      fetch(mttrUrl, { headers: { 'Accept': 'text/html' }, credentials: 'same-origin' })
-        .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
-        .then(function (txt) {
-          var doc = new DOMParser().parseFromString(txt, 'text/html');
-          var parseDate = function (cell) {
-            if (!cell) return null;
-            var t = (cell.textContent || '').replace(/\s+/g, ' ').trim();
-            if (!t) return null;
-            var iso = parseCellDate(t);
-            if (!iso) return null;
-            var d = new Date(iso + 'T00:00:00');
-            return isNaN(d) ? null : d;
-          };
+      // Average closing time across the 30 most recently closed issues.
+      previewIssues([['status_id', 'c']], ['closed_on', 'created_on'], 'closed_on:desc,id:desc', 30)
+        .then(function (issues) {
           var days = [];
-          Array.prototype.forEach.call(doc.querySelectorAll('table.issues tbody tr'), function (tr) {
-            var c = parseDate(tr.querySelector('td.closed_on'));
-            var o = parseDate(tr.querySelector('td.created_on'));
-            if (c && o) days.push((c - o) / 864e5);
+          issues.forEach(function (issue) {
+            var closed = parseCellDate(issue.closed_on);
+            var created = parseCellDate(issue.created_on);
+            if (closed && created) {
+              days.push((Date.parse(closed) - Date.parse(created)) / 864e5);
+            }
           });
 
           if (!days.length) { setOpValue('mttr', null); return; }
@@ -1908,14 +1928,19 @@ var RM_I18N = (function () {
       var stalledFor = null;
       function loadStalled() {
         var date = daysAgo(vzConf.stalledDays);
-        var url = queryUrl([['status_id', 'o'], ['updated_on', '<=', date]]);
-        $('#vz-op-stalled').attr('href', url);
+        var filters = [['status_id', 'o'], ['updated_on', '<=', date]];
+        $('#vz-op-stalled').attr('href', queryUrl(filters));
         if (stalledFor === date) return;
         stalledFor = date;
         setOpValue('stalled', null);
-        vzCount(url)
-          .then(function (n) { setOpValue('stalled', n); })
-          .catch(function (e) { console.error('Vistazo moderno [stalled]:', e); stalledFor = null; setOpValue('stalled', null); });
+        vzCount(filters)
+          .then(function (n) { if (stalledFor === date) setOpValue('stalled', n); })
+          .catch(function (e) {
+            console.error('Vistazo moderno [stalled]:', e);
+            if (stalledFor !== date) return;
+            stalledFor = null;
+            setOpValue('stalled', null);
+          });
       }
 
       var checkRow = function (key, label) {
@@ -2684,41 +2709,6 @@ var RM_I18N = (function () {
       });
     }
 
-    function csv(url) {
-      return fetch(url, { headers: { 'Accept': 'text/csv' }, credentials: 'same-origin' })
-        .then(function (r) {
-          if (!r.ok) throw new Error('HTTP ' + r.status + ' ' + url);
-          var type = r.headers.get('content-type') || '';
-          if (type.indexOf('csv') === -1) throw new Error('Unexpected content-type: ' + type);
-          return r.text();
-        });
-    }
-
-    function csvRows(source) {
-      var rows = [], row = [], cell = '', quoted = false;
-      for (var i = 0; i < source.length; i++) {
-        var ch = source[i];
-        if (quoted) {
-          if (ch === '"') {
-            if (source[i + 1] === '"') { cell += '"'; i++; }
-            else quoted = false;
-          } else {
-            cell += ch;
-          }
-        } else if (ch === '"') {
-          quoted = true;
-        } else if (ch === ',') {
-          row.push(cell); cell = '';
-        } else if (ch === '\n') {
-          row.push(cell); rows.push(row); row = []; cell = '';
-        } else if (ch !== '\r') {
-          cell += ch;
-        }
-      }
-      if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
-      return rows;
-    }
-
     function setValue(id, value, sub) {
       var v = document.getElementById('rh-' + id);
       if (v) v.textContent = value;
@@ -2777,10 +2767,10 @@ var RM_I18N = (function () {
     }
 
     function loadHours() {
-      return csv('/time_entries.csv?from=' + encodeURIComponent(weekAgo) +
+      return RM_CSV.read('/time_entries.csv?from=' + encodeURIComponent(weekAgo) +
         '&to=' + encodeURIComponent(today) + '&c%5B%5D=hours')
         .then(function (source) {
-          var rows = csvRows(source).slice(1);
+          var rows = RM_CSV.rows(source).slice(1);
           var sum = 0;
           rows.forEach(function (r) {
             var h = parseFloat(String(r[0]).replace(',', '.'));

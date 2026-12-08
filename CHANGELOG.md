@@ -4,6 +4,31 @@ All notable changes to Lumen are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.9.1] — 2026-12-08
+
+Bring Lumen level with `redmine-modern-theme-mf-v7` 1.9.1.
+
+### Fixed
+
+- **Tracker KPI cards missing on issue lists that show a Due date column.** With a saved
+  query that includes *Due date* (`query_id=9`), the cards did not render; the default
+  view was fine. The KPI block calls `colorDueDates()` before its fetch, and that used
+  `parseDate()` → `parseCellDate()`, which lived inside `init()` of the Vistazo IIFE —
+  a function that returns immediately unless the page is the project overview. On the
+  issue list that threw `ReferenceError: parseCellDate is not defined`, the exception
+  aborted `start()` before the report fetch, and no cards were inserted. It only fired
+  when the table had `td.due_date`, which is why it depended on the query.
+
+  `parseCellDate` and its export as `window.rmParseCellDate` now sit at the IIFE scope,
+  outside `init()`, so they exist on every page. The KPI `parseDate` uses that global and
+  falls back to a minimal ISO parse.
+
+- Side effect fixed: **the due-date colouring in the issue list had never worked** (the
+  same `ReferenceError`, swallowed by the block's `safe()`). Overdue and due-soon rows are
+  now coloured.
+
+- The theme version is now `1.9.1`.
+
 ## [1.9.0] — 2026-12-08
 
 Bring Lumen level with `redmine-modern-theme-mf-v7` 1.9.0.

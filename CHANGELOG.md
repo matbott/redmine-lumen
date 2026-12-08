@@ -4,6 +4,30 @@ All notable changes to Lumen are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.9.0] — 2026-12-08
+
+Bring Lumen level with `redmine-modern-theme-mf-v7` 1.9.0.
+
+### Added
+
+- **Collapsed filters summary on the issue list.** When the *Filters* fieldset is
+  collapsed, one line says what is being filtered
+  (`Status: open · Tracker: Bugs · Priority: Normal`) and clicking it reopens the
+  filters. The state is remembered per browser (`localStorage`, key
+  `rm-filters-collapsed`). Adapted from `acosonic/redmine-modern-theme` (MIT), branch
+  `redmine-7`.
+
+  The delicate part, same as upstream: core's `toggleFieldset` uses jQuery's `.toggle()`,
+  which *shows* a block a stylesheet hides. So the early script sets
+  `data-rm-filters="collapsed"` before the first paint and the block then applies the
+  remembered state through core's own function, in the same task. The summary is re-read
+  with a `MutationObserver` because core builds the filter rows in its own ready handler.
+
+  Strings are ES/EN through `RM_I18N` (`showFilters`, `noFilters`); upstream had them
+  hardcoded in English.
+
+- The theme version is now `1.9.0`.
+
 ## [1.8.8] — 2026-11-30
 
 ### Removed
